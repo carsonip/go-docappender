@@ -366,14 +366,18 @@ func BenchmarkAppenderHighConcurrency(b *testing.B) {
 			require.NoError(b, err)
 			defer indexer.Close(context.Background())
 
-			documentBody := newDocumentBody()
-			b.SetBytes(int64(documentBody.Len()))
+			// Use a pool of distinct, realistically compressible documents.
+			// Identical documents compress so well that a flush would hold
+			// ~1M documents, which prevents autoscaling from kicking in.
+			bodies := newDistinctDocumentBodies(4096)
+			b.SetBytes(int64(bodies[0].Len()))
 
 			// RunParallel starts SetParallelism*GOMAXPROCS goroutines.
 			b.SetParallelism((producers + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0))
 			b.ReportAllocs()
 			b.ResetTimer()
 			b.RunParallel(func(pb *testing.PB) {
+				n := rand.IntN(len(bodies))
 				for {
 					// Each "request" has its own cancellable context, like
 					// an incoming HTTP request would.
@@ -383,7 +387,8 @@ func BenchmarkAppenderHighConcurrency(b *testing.B) {
 							cancel()
 							return
 						}
-						documentBodyCopy := *documentBody
+						documentBodyCopy := *bodies[n%len(bodies)]
+						n++
 						if err := indexer.Add(ctx, "logs-foo-testing", &documentBodyCopy); err != nil {
 							cancel()
 							b.Error(err)
@@ -401,6 +406,35 @@ func BenchmarkAppenderHighConcurrency(b *testing.B) {
 			assert.Equal(b, int64(b.N), indexed)
 		})
 	}
+}
+
+// newDistinctDocumentBodies returns n documents of a few hundred bytes each,
+// with random identifiers and messages.
+func newDistinctDocumentBodies(n int) []*bytes.Reader {
+	rng := rand.New(rand.NewPCG(1, 2))
+	hex := func(n int) string {
+		const digits = "0123456789abcdef"
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = digits[rng.IntN(len(digits))]
+		}
+		return string(b)
+	}
+	bodies := make([]*bytes.Reader, n)
+	for i := range bodies {
+		bodies[i] = newJSONReader(map[string]any{
+			"@timestamp":            time.Now().Format(docappendertest.TimestampFormat),
+			"data_stream.type":      "logs",
+			"data_stream.dataset":   "foo",
+			"data_stream.namespace": "testing",
+			"trace.id":              hex(32),
+			"transaction.id":        hex(16),
+			"span.id":               hex(16),
+			"http.url":              "https://example.com/api/" + hex(12),
+			"message":               hex(200),
+		})
+	}
+	return bodies
 }
 
 func newDocumentBody() *bytes.Reader {
