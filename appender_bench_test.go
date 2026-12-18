@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.elastic.co/fastjson"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.uber.org/zap"
 
 	"github.com/elastic/elastic-transport-go/v8/elastictransport"
@@ -350,7 +351,13 @@ func BenchmarkAppenderHighConcurrency(b *testing.B) {
 		b.Run(fmt.Sprintf("Producers%d", producers), func(b *testing.B) {
 			var indexed int64
 			client := newESClient(b, &indexed)
+			// Use a real meter provider, as apm-server does, so that the
+			// cost of per-document metric updates is represented.
+			rdr := sdkmetric.NewManualReader()
+			mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(rdr))
+			defer func() { _ = mp.Shutdown(context.Background()) }()
 			indexer, err := docappender.New(client, docappender.Config{
+				MeterProvider:      mp,
 				CompressionLevel:   gzip.BestSpeed,
 				FlushInterval:      time.Second,
 				FlushBytes:         1 << 20,
