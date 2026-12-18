@@ -23,8 +23,10 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -329,6 +331,76 @@ func benchmarkAppenderPool(b *testing.B, appenderCount, guaranteed, maxPerID, to
 
 	// Verify all documents were indexed
 	assert.Equal(b, int64(b.N), indexed)
+}
+
+// BenchmarkAppenderHighConcurrency approximates how apm-server uses the
+// Appender under high intake load: many request-handling goroutines, each with
+// its own request-scoped context, add a small batch of events (one Add call per
+// event) and then move on to the next "request". Active indexer autoscaling is
+// enabled and scales up quickly, so that after warm-up the number of active
+// indexers is not the bottleneck and the shared bulkItems channel is.
+//
+// The number of producer goroutines is varied, to show how throughput degrades
+// when many goroutines contend on the Appender's internal queue. The
+// events/sec metric is the figure to compare. To see where time goes, run with
+// -mutexprofile / -blockprofile / -cpuprofile.
+func BenchmarkAppenderHighConcurrency(b *testing.B) {
+	const eventsPerRequest = 20
+	for _, producers := range []int{16, 256, 1024} {
+		b.Run(fmt.Sprintf("Producers%d", producers), func(b *testing.B) {
+			var indexed int64
+			client := newESClient(b, &indexed)
+			indexer, err := docappender.New(client, docappender.Config{
+				CompressionLevel:   gzip.BestSpeed,
+				FlushInterval:      time.Second,
+				FlushBytes:         1 << 20,
+				DocumentBufferSize: 26214,
+				MaxRequests:        64,
+				Scaling: docappender.ScalingConfig{
+					ScaleUp: docappender.ScaleActionConfig{
+						Threshold: 1, // Scale immediately
+						CoolDown:  1,
+					},
+				},
+			})
+			require.NoError(b, err)
+			defer indexer.Close(context.Background())
+
+			documentBody := newDocumentBody()
+			b.SetBytes(int64(documentBody.Len()))
+
+			// RunParallel starts SetParallelism*GOMAXPROCS goroutines.
+			b.SetParallelism((producers + runtime.GOMAXPROCS(0) - 1) / runtime.GOMAXPROCS(0))
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for {
+					// Each "request" has its own cancellable context, like
+					// an incoming HTTP request would.
+					ctx, cancel := context.WithCancel(context.Background())
+					for range eventsPerRequest {
+						if !pb.Next() {
+							cancel()
+							return
+						}
+						documentBodyCopy := *documentBody
+						if err := indexer.Add(ctx, "logs-foo-testing", &documentBodyCopy); err != nil {
+							cancel()
+							b.Error(err)
+							return
+						}
+					}
+					cancel()
+				}
+			})
+			b.StopTimer()
+			b.ReportMetric(float64(b.N)/b.Elapsed().Seconds(), "events/sec")
+			b.ReportMetric(float64(indexer.IndexersActive()), "active_indexers")
+			// Closing the indexer flushes enqueued events.
+			require.NoError(b, indexer.Close(context.Background()))
+			assert.Equal(b, int64(b.N), indexed)
+		})
+	}
 }
 
 func newDocumentBody() *bytes.Reader {
